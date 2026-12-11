@@ -175,6 +175,87 @@ Superagent 侧不可用时回一张"暂不可用"卡片，不会静默失败。
 > 受 `FEISHU_ALLOWED_CHAT_IDS` 白名单约束（目标 chat 不在白名单内直接报错），且必须带 `om_` 开头的源消息 id。
 > 独立进程调用：`python superagent_feishu_send.py <payload.json>`。
 
+### Codex 控制通道（`/codex` —— 与 DSH 在同一个飞书对话里）
+
+**这是本桥最容易被漏装的一块。** 桥的 `bridge.py` 里虽然写好了 `/codex` 的路由：
+
+```python
+from codex_commands import CodexChannel, is_command as is_codex_command
+```
+
+但它背后依赖 `~/.dsh/codex-bridge/client.py`（`codex_commands.py` 第 10 行 `from client import call`）。
+**如果这两个文件不存在，`bridge.py` 的 `except ImportError` 会把 codex 静默降级成空实现** ——
+表现是：`/codex 任务` 发出去毫无反应，日志里也没有报错。
+
+所以要用这个功能，必须把 `codex-bridge/` 目录也装到 `~/.dsh/codex-bridge/`。
+
+#### 架构
+
+```
+飞书消息 ─┬─ 普通文本 ──→ DSH 会话（DeepSeek）
+          └─ /codex xxx ─→ CodexChannel
+                              │
+                              ├─ client.py ──(Unix socket / TCP)──┐
+                              │                                    │
+                              └────────────────────────→ service.py （控制服务）
+                                                          │
+                                                          ├─ state.sqlite（绑定关系）
+                                                          └─ ws://127.0.0.1:4507（Codex appserver）
+```
+
+**关键点：两条通道共用同一个飞书会话**，靠命令前缀分流。`/codex` 走 Codex，
+其余走 DeepSeek，互不干扰。
+
+#### 传输层：为什么 POSIX 和 Windows 不一样
+
+| 平台 | 传输 | 地址 | 原因 |
+|---|---|---|---|
+| Linux / macOS | Unix domain socket | `$XDG_RUNTIME_DIR/dsh-codex-control.sock` | 文件权限（0600）即可控访问，不占端口，无防火墙弹窗 |
+| Windows | TCP 回环 | `127.0.0.1:4510` | `AF_UNIX` 在 Windows 上支持有限，`os.getuid()` 也不存在 |
+
+两端（`client.py` 和 `service.py`）用**完全相同的地址解析逻辑**，改一边必须同步改另一边，
+否则会出现「服务在监听但客户端连不上」。
+
+可用环境变量覆盖（两端都要设）：
+`DSH_CODEX_CONTROL_SOCKET`（POSIX 路径）｜`DSH_CODEX_CONTROL_HOST` / `DSH_CODEX_CONTROL_PORT`（Windows）
+
+#### 安装（Windows）
+
+```powershell
+# 1. 拷目录
+Copy-Item -Recurse codex-bridge "$env:USERPROFILE\.dsh\codex-bridge"
+
+# 2. 装依赖
+pip install websockets
+
+# 3. 确认真能连上（可选）
+python "$env:USERPROFILE\.dsh\codex-bridge\client.py" --transport
+python "$env:USERPROFILE\.dsh\codex-bridge\client.py" status
+
+# 4. 先手工跑一次，确认无报错
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\codex-bridge\start-control.ps1"
+
+# 5. 确认可用后，注册成「登录自启」的计划任务（另开一个窗口跑）
+schtasks /Create /TN "DSH-Codex-Control" /SC ONLOGON /RL LIMITED `
+  /TR "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%USERPROFILE%\.dsh\codex-bridge\start-control.ps1""
+```
+
+#### 自检清单
+
+| 症状 | 原因 | 查法 |
+|---|---|---|
+| `/codex 新建` 无任何回复 | `client.py` 缺失 → ImportError 降级 | `python -c "import sys;sys.path.insert(0,'...codex-bridge');from client import call"` |
+| `client.py status` 报连接被拒 | 控制服务没启动 | `netstat -ano \| findstr 4510`（Win）/ `ls -l /run/user/$UID/*.sock`（Linux） |
+| 服务起来了但 `/codex` 仍无响应 | 桥用旧代码（没重启） | 重启桥进程 |
+| `state.sqlite` 写不进去 | 目录只读 / 被占用 | 确认 `~/.dsh/codex-bridge` 可写 |
+
+#### 安全边界
+
+- 控制服务**只听回环**（Unix socket 或 `127.0.0.1`），不对外暴露
+- `appserver.token`、`state.sqlite`、`aliases.json` 都是**本机运行时文件**，已在 `.gitignore` 里
+- 桥的 `/codex` 路由**受 `FEISHU_ALLOWED_CHAT_IDS` / `FEISHU_ALLOWED_SENDER_OPEN_IDS` 双重限制**
+  —— 白名单为空时，任何人都无法通过飞书触发本机的 Codex 执行
+
 ### 离线验证
 
 在仓库根目录运行以下命令，不需要真实飞书凭据，也不会发送飞书消息：

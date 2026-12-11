@@ -32,3 +32,10 @@ settings.json
 .vscode/
 .idea/
 .DS_Store
+
+# Codex 控制服务运行时数据（不要提交）
+codex-bridge/state.sqlite
+codex-bridge/state.sqlite-shm
+codex-bridge/state.sqlite-wal
+codex-bridge/aliases.json
+codex-bridge/appserver.token
