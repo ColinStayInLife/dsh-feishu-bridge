@@ -219,25 +219,30 @@ from codex_commands import CodexChannel, is_command as is_codex_command
 可用环境变量覆盖（两端都要设）：
 `DSH_CODEX_CONTROL_SOCKET`（POSIX 路径）｜`DSH_CODEX_CONTROL_HOST` / `DSH_CODEX_CONTROL_PORT`（Windows）
 
-#### 安装（Windows）
+#### 安装（Windows）—— 一条命令
 
 ```powershell
-# 1. 拷目录
+# 在仓库根目录
+powershell -NoProfile -ExecutionPolicy Bypass -File codex-bridge\install-codex.ps1
+```
+
+脚本**幂等**（可重复跑），会自动：拷文件 → 装 `websockets` → 语法自检 →
+查 Codex CLI → 查 appserver → **起服务实测 `status` 调用** → 注册登录自启计划任务。
+
+退出码 `0` = 全就绪；`1` = 有阻塞项（末尾列出「待解决」）。
+
+**也可以让 AI 来装** —— 把 `codex-bridge/PROMPT-codex-install.md` 全文粘给
+Windows 上的 AI，它会自己执行、自己验证、自己排错。这个文件里包含：
+现状检查命令、报错对照表、6 步验证清单、以及明确的「不要动什么」约束。
+
+#### 手工安装（不想用脚本时）
+
+```powershell
 Copy-Item -Recurse codex-bridge "$env:USERPROFILE\.dsh\codex-bridge"
-
-# 2. 装依赖
 pip install websockets
-
-# 3. 确认真能连上（可选）
 python "$env:USERPROFILE\.dsh\codex-bridge\client.py" --transport
 python "$env:USERPROFILE\.dsh\codex-bridge\client.py" status
-
-# 4. 先手工跑一次，确认无报错
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.dsh\codex-bridge\start-control.ps1"
-
-# 5. 确认可用后，注册成「登录自启」的计划任务（另开一个窗口跑）
-schtasks /Create /TN "DSH-Codex-Control" /SC ONLOGON /RL LIMITED `
-  /TR "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%USERPROFILE%\.dsh\codex-bridge\start-control.ps1""
 ```
 
 #### 自检清单
