@@ -36,6 +36,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from urllib import request as urlrequest
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from superagent_commands import SuperagentChannel, command_text as superagent_command_text
 try:
     from codex_commands import CodexChannel, is_command as is_codex_command
     CODEX_AVAILABLE = True
@@ -73,6 +74,7 @@ HERMES_USER_MD = HERMES_DIR / "memories" / "USER.md"
 HERMES_MEMORY_MD = HERMES_DIR / "memories" / "MEMORY.md"
 
 DSH_API_BASE = os.getenv("DSH_API_BASE", "http://127.0.0.1:3080").rstrip("/")
+BOOTSTRAP_MODE = os.getenv("FEISHU_BOOTSTRAP_MODE", "").strip().lower() in {"1", "true", "yes"}
 DSH_WORKSPACE_ID = os.getenv("DSH_FEISHU_WORKSPACE_ID", "")
 # 单次轮询窗口。⚠️ 2026-09-18 修 bug：此前 900s（15 分钟）是**硬超时**，
 # 超时后桥接直接放弃并 return，**那条回复永久丢失** —— 表现为"思考久了有结果也不回复"。
@@ -835,7 +837,13 @@ class DshApi:
             )
             return -1
         except DshApiError as exc:
+            # Older DSH builds answer "past cursor <N>"; newer ones validate the
+            # cut up front and answer
+            # "session history cut 9007199254740991 exceeds <N>".
+            # Both wordings carry the cursor in the message.
             match = re.search(r"past cursor (\d+)", exc.message)
+            if not match:
+                match = re.search(r"session history cut \d+ exceeds (\d+)", exc.message)
             if match:
                 return int(match.group(1))
             if exc.code in {"session/not-found", "session-not-found"}:
@@ -1712,6 +1720,8 @@ class Bridge:
         self.chat_locks: Dict[str, threading.Lock] = {}
         self.chat_locks_guard = threading.Lock()
         self.feishu = FeishuSender(self.app_id, self.app_secret)
+        self.superagent = SuperagentChannel(self.feishu, self.app_secret)
+        self.superagent_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="superagent-control")
         self.codex = CodexChannel(self.feishu, self.allowed_chat_ids)
         self.codex_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="codex-control")
         self.approval_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="approval-control")
@@ -1974,6 +1984,13 @@ class Bridge:
                 return
 
             # Control traffic must bypass the long-running DSH chat lock and pool.
+            if not image_key and superagent_command_text(text) is not None:
+                root_id = str(getattr(message, "root_id", None) or getattr(message, "parent_id", None) or "")
+                self.superagent_executor.submit(
+                    self.superagent.handle, chat_id, sender_id, message_id, text, root_id
+                )
+                return
+
             if not image_key and is_codex_command(text):
                 self.codex_executor.submit(self.codex.handle, chat_id, message_id, text)
                 return

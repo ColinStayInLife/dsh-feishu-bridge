@@ -14,6 +14,7 @@
 - 首次可用握手模式自报 `open_id` / `chat_id`，方便配置白名单
 - 回复卡片的标题自动提取内容概览
 - 宿主审批转发到飞书；回复 `批准 编号` / `拒绝 编号`，不占用模型对话队列
+- **`/superagent` 命令**：把手机飞书的指令转给本地 Superagent（3082）开工单，不占用对话会话
 - Windows 隐藏启动器、自动重启和单实例保护
 
 ---
@@ -107,6 +108,7 @@ journalctl --user -u dsh-feishu-bridge -f
 | `FEISHU_ALLOWED_CHAT_IDS` | 空 | 允许的 chat_id，逗号分隔。空=全部拒绝 |
 | `FEISHU_ALLOWED_SENDER_OPEN_IDS` | 空 | 允许的发送者 open_id，逗号分隔 |
 | `FEISHU_BOOTSTRAP` | `0` | `1`=握手模式，只回 id 不转发 |
+| `FEISHU_BOOTSTRAP_MODE` | 空 | 新版变量名，语义同 `FEISHU_BOOTSTRAP`（`1`/`true`/`yes` 均生效） |
 | `FEISHU_ENV_FILE` | 桥目录的 `.env` | 凭据文件路径 |
 | `DSH_API_BASE` | `http://127.0.0.1:3080` | DSH Web API |
 | `DSH_FEISHU_WORKSPACE_ID` | 空 | **必填**，DSH workspace id |
@@ -146,6 +148,33 @@ DSH_FEISHU_BRIDGE_DIR="$HOME/.dsh/feishu-bridge" dsh web \
 通知发送失败会重试；超时、取消或没有回复均拒绝。审批策略为 `never` 的会话不会产生审批请求。
 自定义目录时，桥的 `FEISHU_APPROVAL_PIPE_DIR` 和宿主的 `DSH_APPROVAL_PIPE_DIR` 必须一致。
 
+### Superagent 控制通道（手机 → 电脑干活）
+
+桥内置了一条通往 [dsh-superagent](https://github.com/ColinStayInLife/dsh-superagent-windows) 的短路：
+在飞书里以 `/superagent` 开头的消息**不经 DSH 会话**，直接转给本地 Superagent 服务（默认 `127.0.0.1:3082`）开工单。
+所以手机上发一句话，电脑上就有独立的 agent 会话去改代码、跑测试、开 PR。
+
+| 消息 | 行为 |
+|---|---|
+| `/superagent 把登录页的错别字改掉` | 创建工单，交 Superagent 执行 |
+| `/superagent 状态` | 回一张卡片：服务状态 / 运行中 / 排队 / 是否接单 |
+| `/superagent` 或 `/superagent help` | 回使用说明 |
+
+**三条设计约束：**
+
+1. **鉴权由 App Secret 派生**：`token = sha256("superagent-bridge-v1:" + FEISHU_APP_SECRET)`，
+   请求头带 `x-superagent-bridge`。Superagent 侧用同一算法校验，因此**两个服务只要共用同一份飞书凭据就能互认，不需要额外配密钥**。
+2. **不占用对话会话**：命令走独立的 `ThreadPoolExecutor`（2 线程），普通消息仍由原桥接处理，互不阻塞。
+3. **只响应显式命令**：`/superagent` 前缀不匹配的消息一律走原路径，
+   避免普通聊天被误判成工单；图片消息（`image_key` 非空）也不走这条路。
+
+**端点**：`submit`（创建工单，可带 `root_id` 回帖到原消息）、`status`（查询）。
+Superagent 侧不可用时回一张"暂不可用"卡片，不会静默失败。
+
+> 反向通道：Superagent 的产出通过 `superagent_feishu_send.py` 用**同一份 bot 凭据**发回飞书，
+> 受 `FEISHU_ALLOWED_CHAT_IDS` 白名单约束（目标 chat 不在白名单内直接报错），且必须带 `om_` 开头的源消息 id。
+> 独立进程调用：`python superagent_feishu_send.py <payload.json>`。
+
 ### 离线验证
 
 在仓库根目录运行以下命令，不需要真实飞书凭据，也不会发送飞书消息：
@@ -153,10 +182,12 @@ DSH_FEISHU_BRIDGE_DIR="$HOME/.dsh/feishu-bridge" dsh web \
 ```bash
 python tests/test_features.py
 python tests/test_regressions.py
+python tests/test_superagent.py
 node --test tests/approval-feishu.test.mjs
 ```
 
-共 38 项断言/测试，覆盖卡片标题、审批解析、入口配置、SDK 兼容、跨进程锁、任务等待时的审批调度、通知重试，以及宿主超时和取消清理。
+共 50 余项断言/测试，覆盖卡片标题、审批解析、入口配置、SDK 兼容、跨进程锁、任务等待时的审批调度、通知重试、
+宿主超时和取消清理，以及 superagent 命令解析、鉴权 token 派生与失败降级。
 
 ---
 
@@ -175,6 +206,16 @@ node --test tests/approval-feishu.test.mjs
 
 ### 4. Windows 用 `msvcrt` 而不是 `fcntl`
 两个平台的锁语义不同：POSIX 记录锁按**进程**，Windows `LockFile` 按**句柄**。跨平台必须分支。
+
+### 5. `/superagent` 必须短路，不能转发给 DSH
+如果把它当普通消息转发给 DSH，模型会**用对话方式回应**（比如"好的，我来看看"）而不是真的开工单，
+还会污染那个 chat 的会话上下文。所以要在消息回调里**先判断前缀再分流**，命中后直接 `return`，
+连图片分支都不进。
+
+### 6. DSH 会话游标的两种报错措辞都要认
+取历史时要先要一个很大的游标再回退。**老版本** DSH 回 `past cursor <N>`，
+**新版本**改成前置校验后回 `session history cut 9007199254740991 exceeds <N>`。
+两种措辞都带真实游标，正则要同时匹配，否则升级 DSH 后桥会取不到历史（表现为回复缺上下文）。
 
 ---
 

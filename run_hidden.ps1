@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 # run_hidden.ps1 — 计划任务 DSH-Feishu-Bridge / DSH-Web 的隐藏启动器
 # 由 schtasks 调用：powershell -File run_hidden.ps1 -Component Bridge|Web
 param(
@@ -16,11 +16,11 @@ try { $ownsLauncher = $launcherMutex.WaitOne(0) }
 catch [System.Threading.AbandonedMutexException] { $ownsLauncher = $true }
 if (-not $ownsLauncher) { $launcherMutex.Dispose(); exit 0 }
 $base = Split-Path -Parent $MyInvocation.MyCommand.Path
-$env:DSH_FEISHU_BRIDGE_DIR = $base
 $logDir = Join-Path $base "logs"
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
 $log = Join-Path $logDir ("{0}_stdout.log" -f $Component.ToLower())
 Set-Location $base
+$env:FEISHU_ENV_FILE = Join-Path $base ".env"
 
 function Write-Log($msg) {
     $line = "{0} [run_hidden] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $msg
