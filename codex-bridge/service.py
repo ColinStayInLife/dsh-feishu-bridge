@@ -33,7 +33,12 @@ else:
                   or RUNTIME / 'dsh-codex-control.sock')
     ADDRESS = str(SOCKET)
 
-DEFAULT_CWD = '/home/clawdbot/xiaoxinghua ranliaodianchi/miniaturized-ht-pemfc'
+# 新建/导入会话时的默认工作目录。
+# 原值是一个 Linux 路径（/home/clawdbot/...），在 Windows 上必然触发「项目目录不存在」。
+# 用 DSH_CODEX_DEFAULT_CWD 覆盖；没设时 POSIX 沿原默认、Windows 落在家目录。
+_POSIX_DEFAULT_CWD = '/home/clawdbot/xiaoxinghua ranliaodianchi/miniaturized-ht-pemfc'
+DEFAULT_CWD = (os.environ.get('DSH_CODEX_DEFAULT_CWD')
+               or (str(Path.home()) if IS_WINDOWS else _POSIX_DEFAULT_CWD))
 # 桥新建/导入会话时的默认模型。
 # 必须显式给：codex 全局 config.toml 的 model= 是 deepseek-flash，而 codex 这里是
 # ChatGPT 登录（auth_mode=chatgpt），两者不匹配会直接 400
@@ -524,9 +529,14 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write((json.dumps(result, ensure_ascii=False) + '\n').encode())
 
 
-class UnixServer(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
-    allow_reuse_address = True
+# AF_UNIX 只在 POSIX 上存在：Windows 的 socketserver 没有 ThreadingUnixStreamServer，
+# 无条件定义会在 import 阶段就抛 AttributeError（服务启动即退出，且 4507 侧看不到任何日志）。
+if hasattr(socketserver, 'ThreadingUnixStreamServer'):
+    class UnixServer(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+        allow_reuse_address = True
+else:  # Windows：只走 TCP 回环（make_server 里 IS_WINDOWS 分支）
+    UnixServer = None
 
 
 class TcpServer(socketserver.ThreadingTCPServer):
